@@ -46,7 +46,25 @@ http.Handle("/mcp", mindthedragons.Track(server.NewStreamableHTTPServer(s), mind
 
 Wrap the MCP handler itself, inside your own sign-in middleware. Wrap a handler once, never twice: otherwise every call is recorded twice.
 
-**A server that is not reached over HTTP**, such as one that runs over stdio: see [The plain function](#the-plain-function).
+**A server that is not reached over HTTP**, such as one that runs over standard input and output. `TrackStdio` wraps the reader and the writer and hands back a pair that behaves exactly like them:
+
+```go
+in, out := mindthedragons.TrackStdio(os.Stdin, os.Stdout, mindthedragons.Options{
+	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
+	Endpoint: "ENDPOINT",
+})
+
+// The official MCP package:
+err := server.Run(ctx, &mcp.IOTransport{Reader: in, Writer: out})
+
+// mcp-go:
+err := server.NewStdioServer(s).Listen(ctx, in, out)
+
+// Before the program ends, send what still waits in memory.
+mindthedragons.Flush(context.Background())
+```
+
+**Anything else:** see [The plain function](#the-plain-function).
 
 ## What it works out by itself
 
@@ -92,11 +110,12 @@ mindthedragons.Track(handler, mindthedragons.Options{
 })
 ```
 
-1. `Identify` runs after the answer has gone out, so it adds no waiting. It is given the request as the wrapped handler got it. If it panics, or takes longer than two seconds, the call is recorded without IDs.
+1. `Identify` runs after the answer has gone out, so it adds no waiting. It is given the request as the wrapped handler got it. For a server over standard input and output there is no request, and it is given `nil`. If it panics, or takes longer than two seconds, the call is recorded without IDs.
 2. `User` and `Account` are the two names every screen knows. `Other` holds up to three more of your own naming, for example `"project"`. Use your own ID for a user, not an email address. Never give a key, a token or a session ID as an ID.
 3. **Every ID is scrambled on your server before it is sent** (HMAC-SHA-256, cut to 32 hex characters). The secret is your server's key, or `IDSecret` if you set one. Mind the Dragons cannot turn a scrambled ID back.
 4. Real IDs are off by default. You can turn them on in the app for one name, such as "user". Only a plain ID is then sent as it is, never an email address. `NeverSendRealIDs` rules it out, whatever is turned on in the app.
 5. To tell new users from existing ones, set `UserCreated` to when the user's account was created. The date never leaves your server. Only "new: yes or no" does.
+6. A tool's own code can also say it at the moment it knows: `mindthedragons.Identify(ctx, mindthedragons.Identity{Other: map[string]string{"project": project.ID}})`, with the context the tool was called with. This works where your MCP package hands the request's context on to your tool. mcp-go does over HTTP. The official MCP package does not: use the `Identify` setting there.
 
 ## Long jobs
 
@@ -124,7 +143,13 @@ Some things are turned on in the Mind the Dragons app, with no change to your co
 
 **Real IDs.** See [Who a call is for](#who-a-call-is-for).
 
-The switches that add an input or a tool to your server ("Likes", "Reasons for calls", "What is missing", "Feedback", "AI model name") are not in the Hatchling for Go yet. Turning them on in the app changes nothing on a Go server.
+**What agents see.** "Likes", "Reasons for calls", "What is missing", "Feedback" and "AI model name" add an optional input or a tool to your server, so your code has to allow them first, once, with `AllowAppSwitches: true`. Without it nothing in the Hatchling ever touches a request or an answer. With it:
+
+1. While a switch is on in the app, your server's list of tools goes out with what the switch adds.
+2. What a switch adds to a call is taken out before your server sees the call. A request with nothing of ours in it reaches your server byte for byte.
+3. A call to an added tool goes to your server first, so your own sign-in still decides who gets an answer. Your server has no such tool and says so, and only then does the agent get the added tool's answer. An answer in which your server refuses the request for another reason goes out as it is.
+4. It never waits on the network. Everything it adds has a name that starts with `mindthedragons_`. A tool that has an input of the same name itself is left alone.
+5. So that a server that has just started knows which switches are on, the Hatchling keeps that in a small file in the cache folder of the computer it runs on (`mindthedragons/switches-….json`). The file holds six yes-or-no values and a time, and nothing else.
 
 ## The plain function
 
@@ -159,7 +184,8 @@ recorder.Record(mindthedragons.Call{
 | `Identify` | Says who a call is for. |
 | `IDSecret` | A secret of your own that IDs are scrambled with. Without it the server's key is used, and scrambled IDs start over when the key is replaced. |
 | `StillWorking` | For a server with long jobs that has its own way of answering "still working". |
-| `NeverSendValues` | Makes sure no value an agent sends and no error message ever leaves your server. |
+| `AllowAppSwitches` | Allows the switches in the app that add an input or a tool. |
+| `NeverSendValues` | Makes sure no value an agent sends and no error message ever leaves your server. It also rules out the switches that add an input or a tool. |
 | `NeverSendRealIDs` | Makes sure no ID ever leaves your server unscrambled. |
 | `NeverSendAddress` | Makes sure nothing about where your server is reached is sent. |
 | `Timeout` | How long one try at sending may take. Default 10 seconds. |
@@ -173,9 +199,9 @@ Go 1.22 or later. It is tested with `github.com/modelcontextprotocol/go-sdk` 1.9
 
 1. A call to a tool name your server does not have is not recorded.
 2. A failed call is recorded only once your server's tools are known, from its answer to `tools/list` or from `Tools`.
-3. A server that is not reached over HTTP is not covered by the one line.
-4. A request of more than 256 KB is not recorded. An answer is read up to 2 MB.
-5. The names of a tool's inputs are sent in alphabetical order, not in the order of the tool's definition.
+3. A request of more than 256 KB is not recorded. An answer is read up to 2 MB.
+4. With the switches allowed, an answer is only changed when your server sends it as plain JSON or as an event stream, not packed, and a request of more than 1 MB is handed on as it arrived.
+5. A request or a list of tools that is changed is written out again as JSON. Its numbers stay as they were written. The order of the names inside it can change.
 6. It does not promise that every record arrives. Call `mindthedragons.Flush(ctx)` before your program ends to send what still waits in memory.
 
 ## Working on the Hatchling

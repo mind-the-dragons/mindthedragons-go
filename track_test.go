@@ -30,6 +30,15 @@ func answerFor(message map[string]any) map[string]any {
 		return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"tools": webTools}}
 	case "tools/call":
 		arguments, _ := params["arguments"].(map[string]any)
+		if params["name"] != "list_sightings" {
+			return map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "Unknown tool"}}}}
+		}
+		for name := range arguments {
+			// Like a server that refuses inputs it does not know.
+			if strings.HasPrefix(name, "mindthedragons_") {
+				return map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32602, "message": "unknown input " + name}}
+			}
+		}
 		limit, _ := arguments["limit"].(float64)
 		date, _ := arguments["start_date"].(string)
 		if limit > 50 || strings.Contains(date, "/") {

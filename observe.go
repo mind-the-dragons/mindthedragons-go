@@ -7,6 +7,7 @@
 package mindthedragons
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"regexp"
@@ -508,10 +509,12 @@ type knownTools struct {
 	recorder *Recorder
 	fixed    bool
 	byName   map[string]Tool
+	// orders holds, for each tool, its inputs in the order its definition lists them, when that is known.
+	orders map[string][]string
 }
 
 func newKnownTools(recorder *Recorder, given []Tool) *knownTools {
-	tools := &knownTools{recorder: recorder, fixed: given != nil, byName: map[string]Tool{}}
+	tools := &knownTools{recorder: recorder, fixed: given != nil, byName: map[string]Tool{}, orders: map[string][]string{}}
 	for _, tool := range given {
 		if name, ok := tool["name"].(string); ok {
 			tools.byName[name] = tool
@@ -531,7 +534,7 @@ func (t *knownTools) get(name string) (Tool, bool) {
 }
 
 // learn learns the tool definitions from the server's own answer to "tools/list".
-func (t *knownTools) learn(params, result map[string]any) {
+func (t *knownTools) learn(params, result map[string]any, orders map[string][]string) {
 	listed, ok := result["tools"].([]any)
 	if !ok || t.fixed {
 		return
@@ -539,6 +542,10 @@ func (t *knownTools) learn(params, result map[string]any) {
 	t.mu.Lock()
 	if params["cursor"] == nil {
 		t.byName = map[string]Tool{}
+		t.orders = map[string][]string{}
+	}
+	for name, order := range orders {
+		t.orders[name] = order
 	}
 	for _, item := range listed {
 		if tool, ok := item.(map[string]any); ok {
@@ -551,8 +558,83 @@ func (t *knownTools) learn(params, result map[string]any) {
 	for _, tool := range t.byName {
 		all = append(all, tool)
 	}
+	known := make(map[string][]string, len(t.orders))
+	for name, order := range t.orders {
+		known[name] = order
+	}
 	t.mu.Unlock()
-	t.recorder.SetTools(all)
+	t.recorder.setTools(all, known)
+}
+
+// orderedKeys reads the names of an object in the order they are written.
+type orderedKeys []string
+
+func (keys *orderedKeys) UnmarshalJSON(text []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(text))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return nil
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		name, ok := token.(string)
+		if err != nil || !ok {
+			return nil
+		}
+		*keys = append(*keys, name)
+		var skipped json.RawMessage
+		if decoder.Decode(&skipped) != nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+// inputOrders reads, from a server's answer to "tools/list", the inputs of each tool in the
+// order the tool's definition lists them.
+func inputOrders(answer []byte, stream bool) map[string][]string {
+	type message struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				InputSchema struct {
+					Properties orderedKeys `json:"properties"`
+				} `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	orders := map[string][]string{}
+	take := func(payload []byte) {
+		var one message
+		var many []message
+		if json.Unmarshal(payload, &one) == nil {
+			many = []message{one}
+		} else if json.Unmarshal(payload, &many) != nil {
+			return
+		}
+		for _, each := range many {
+			for _, tool := range each.Result.Tools {
+				if tool.Name != "" && len(tool.InputSchema.Properties) > 0 {
+					orders[tool.Name] = tool.InputSchema.Properties
+				}
+			}
+		}
+	}
+	if !stream {
+		take(answer)
+		return orders
+	}
+	for _, event := range eventEnd.Split(string(answer)+"\n\n", -1) {
+		var data []string
+		for _, line := range strings.Split(strings.ReplaceAll(event, "\r\n", "\n"), "\n") {
+			if rest, ok := strings.CutPrefix(line, "data:"); ok {
+				data = append(data, strings.TrimPrefix(rest, " "))
+			}
+		}
+		if len(data) > 0 {
+			take([]byte(strings.Join(data, "\n")))
+		}
+	}
+	return orders
 }
 
 // callSeen is one "tools/call" and its answer, however they reached us.
@@ -567,6 +649,9 @@ type callSeen struct {
 	serverAddress string
 	client        string
 	identity      *Identity
+	// With the switches allowed: what was taken out of the call, by "intent", "model" and "like".
+	switches bool
+	taken    map[string]any
 }
 
 // recordCall works out the facts of one tool call and hands them to the recorder. False when nothing was recorded.
@@ -637,6 +722,12 @@ func recordCall(recorder *Recorder, tools *knownTools, options *Options, seen ca
 		facts.answer = answerFactsOf(seen.result)
 	}
 	facts.Client, facts.chat, facts.chatSource = sentBy(seen.params, seen.client)
+	if seen.switches {
+		// With the switches allowed, the recorder marks the call and sends what the agent added,
+		// but only what the service says the customer has turned on in the app.
+		facts.switches = true
+		facts.intentText, facts.modelText, facts.likeText = seen.taken["intent"], seen.taken["model"], seen.taken["like"]
+	}
 	recorder.record(facts)
 	return true
 }

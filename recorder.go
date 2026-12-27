@@ -47,7 +47,7 @@ import (
 const (
 	sdkName = "hatchling-go"
 	// Version is the version of this Hatchling.
-	Version = "0.1.0"
+	Version = "0.2.0"
 )
 
 // How a call ended.
@@ -94,6 +94,7 @@ const (
 	namesAgain           = 24 * time.Hour
 	maxRememberedIDs     = 5000
 	maxAnswerFact        = 1_000_000_000
+	maxReports           = 100
 )
 
 var (
@@ -251,10 +252,15 @@ type Recorder struct {
 	askFailedAt  time.Time
 	tools        map[string]*knownTool
 	queue        []*queued
+	reports      []*queued
 	dropped      int
 	reachedAt    string
 	pausedUntil  time.Time
 	pauseAskedAt time.Time
+	// Where the switches are remembered between one start and the next, and what was last written there.
+	memoryFile     string
+	rememberedWhat rememberedSwitches
+	rememberedAt   time.Time
 
 	sending sync.Mutex
 	wake    chan struct{}
@@ -346,6 +352,11 @@ func newRecorder(options RecorderOptions) *Recorder {
 
 // SetTools tells the recorder the server's list of tools. Call it again whenever the list changes.
 func (r *Recorder) SetTools(tools []Tool) {
+	r.setTools(tools, nil)
+}
+
+// setTools does the same, with the inputs of each tool in the order its definition lists them, where that is known.
+func (r *Recorder) setTools(tools []Tool, orders map[string][]string) {
 	defer func() { _ = recover() }()
 	known := map[string]*knownTool{}
 	for _, definition := range tools {
@@ -360,8 +371,18 @@ func (r *Recorder) SetTools(tools []Tool) {
 					tool.inputs = append(tool.inputs, input)
 					tool.inputSet[input] = true
 				}
-				// Go keeps no order for the inputs of a definition, so they are sent in alphabetical order.
+				// Go keeps no order for the inputs of a definition. They are sent in the order the
+				// server's own list has them when that is known, and in alphabetical order otherwise.
 				sort.Strings(tool.inputs)
+				if order := orders[name]; len(order) == len(tool.inputs) {
+					fits := true
+					for _, input := range order {
+						fits = fits && tool.inputSet[input]
+					}
+					if fits {
+						tool.inputs = append([]string(nil), order...)
+					}
+				}
 			}
 			if required, ok := schema["required"].([]any); ok {
 				for _, one := range required {
@@ -384,6 +405,88 @@ func (r *Recorder) Record(call Call) {
 	if r.auto {
 		r.sendSoon()
 	}
+}
+
+// report notes what an agent reported through an added tool: something this server cannot do, a
+// problem, or praise. The text goes through the filter for secrets before it is kept, and it is
+// sent with the next batch only when the ingest service said moments ago that the customer has
+// the switch for that kind of report turned on. "seen" says who sent it, the way a call does.
+func (r *Recorder) report(text, kind string, seen callFacts) {
+	defer func() { _ = recover() }()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.noValues || len(r.reports) >= maxReports || (kind != "missing" && kind != "problem" && kind != "praise") {
+		return
+	}
+	safe := safeReason(text)
+	if safe == "" {
+		return
+	}
+	item := &queued{id: newID(), time: seen.Time, sent: map[string]bool{}, intentText: safe, liked: kind}
+	if item.time.IsZero() {
+		item.time = r.now()
+	}
+	item.identity = cleanIdentity(seen.Identity)
+	item.newUser = isNewUser(seen.Identity, item.time)
+	if chat, ok := cleanChat(seen.chat, seen.chatSource); ok {
+		item.chat, item.chatSource = chat, seen.chatSource
+	}
+	if seen.switches {
+		item.model = "none"
+		if name, ok := seen.modelText.(string); ok && strings.TrimSpace(name) != "" {
+			item.modelName = safeModel(name)
+			item.model = "given"
+			if item.modelName == "" {
+				item.model = "removed"
+			}
+		}
+	}
+	seen.Inputs, seen.Identity, seen.chat, seen.modelText = nil, nil, "", nil
+	item.facts = seen
+	r.reports = append(r.reports, item)
+}
+
+// What the switches in the app say, as this copy of the server last knew it. They only look at what is in memory.
+func (r *Recorder) listed() switchesOn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.noValues || !r.knows() {
+		return switchesOn{}
+	}
+	return switchesOn{intent: r.intentOn, model: r.modelOn, like: r.likeOn, missing: r.missingOn, feedback: r.feedbackOn}
+}
+
+// knownOff says whether this copy of the server knows that the switch a report belongs to is off.
+func (r *Recorder) knownOff(told *report) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.knows() {
+		return false
+	}
+	if told.kind == "missing" {
+		return !r.missingOn
+	}
+	return !r.feedbackOn
+}
+
+// refreshIsDue says whether refresh would ask now. It only looks at what is in memory.
+func (r *Recorder) refreshIsDue() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	return r.usable && (!r.heard || now.Sub(r.turnedOnAt) >= askEvery) && (r.askedAt.IsZero() || now.Sub(r.askedAt) >= askEvery)
+}
+
+// refresh asks the ingest service what is turned on, unless it said so or was asked a short while ago.
+func (r *Recorder) refresh() {
+	defer func() { _ = recover() }()
+	if !r.refreshIsDue() {
+		return
+	}
+	r.mu.Lock()
+	r.askedAt = r.now()
+	r.mu.Unlock()
+	r.ask(r.timeout)
 }
 
 // Dropped says how many records were given up on since the start.
@@ -1058,9 +1161,11 @@ func (r *Recorder) ask(within time.Duration) {
 	status, settings, err := r.send(ctx, http.MethodGet, r.settingsAddress, nil)
 	if err == nil && status >= 200 && status < 300 && settings != nil {
 		r.takeSettings(map[string]any{"settings": settings})
+		r.remember()
 	} else if err == nil && (status == 401 || status == 403) {
 		// The key is not valid any more, for example because the server was removed in the app.
 		r.forget()
+		r.remember()
 	}
 	r.mu.Lock()
 	if r.turnedOnAt.Equal(before) {
@@ -1087,6 +1192,7 @@ func (r *Recorder) postOnce(records []map[string]any) bool {
 		if status >= 200 && status < 300 {
 			if answer != nil {
 				r.takeSettings(answer)
+				r.remember()
 			}
 			return true
 		}
@@ -1159,13 +1265,15 @@ func (r *Recorder) flush() {
 	r.mu.Lock()
 	batch := r.queue
 	r.queue = nil
+	told := r.reports
+	r.reports = nil
 	paused := r.now().Before(r.pausedUntil)
 	askPause := paused && (r.pauseAskedAt.IsZero() || r.now().Sub(r.pauseAskedAt) >= pauseAskEvery)
 	if askPause {
 		r.pauseAskedAt = r.now()
 	}
 	r.mu.Unlock()
-	if len(batch) == 0 || !r.usable {
+	if (len(batch) == 0 && len(told) == 0) || !r.usable {
 		return
 	}
 	// Paused by the service: nothing is sent.
@@ -1181,7 +1289,7 @@ func (r *Recorder) flush() {
 	// customer has it turned on. This runs after the answer has gone out, so asking first makes
 	// nothing wait. It is not asked again when a question got no usable answer a short while ago.
 	r.mu.Lock()
-	wanted := false
+	wanted := len(told) > 0
 	for _, item := range batch {
 		wanted = wanted || item.intent != "" || (r.errorsOn && item.errorText != "")
 	}
@@ -1285,6 +1393,47 @@ func (r *Recorder) flush() {
 		out = append(out, outgoing{record: record, definition: definition, version: version})
 		if values := r.valuesOf(item); len(values) > 0 {
 			out = append(out, valuesRecord(item, "val", values))
+		}
+	}
+	// What agents reported through an added tool, when the service said moments ago that the
+	// customer has the switch for that kind of report turned on. Otherwise it is thrown away here.
+	if fresh {
+		for _, one := range told {
+			kind := one.liked
+			if (kind == "missing" && !r.missingOn) || (kind != "missing" && !r.feedbackOn) {
+				continue
+			}
+			for _, id := range one.identity {
+				one.ids = append(one.ids, scrambledID{Name: id[0], Value: r.scramble(id[0], id[1])})
+			}
+			record := map[string]any{"v": formatVersion, "type": "agent_report", "id": one.id, "time": iso(one.time), "kind": kind, "text": one.intentText}
+			// Who sent it, as on a call: the AI app, the scrambled IDs, the chat and the model's name.
+			if client := strings.TrimSpace(headerText(one.facts.Client)); client != "" {
+				record["client"] = cut(client, 100)
+			}
+			if text := headerText(one.facts.UserAgent); text != "" {
+				record["user_agent"] = text
+			}
+			if text := headerText(one.facts.vendorClient); text != "" {
+				record["vendor_client"] = text
+			}
+			if len(one.ids) > 0 {
+				record["identity"] = one.ids
+				if one.newUser != nil && one.ids[0].Name == "user" {
+					record["new_user"] = *one.newUser
+				}
+			}
+			if one.chat != "" {
+				record["chat"] = r.scramble(chatName, one.chat)
+				record["chat_source"] = one.chatSource
+			}
+			if withModel && one.model != "" {
+				record["model"] = one.model
+				if one.model == "given" {
+					record["model_name"] = one.modelName
+				}
+			}
+			out = append(out, outgoing{record: record})
 		}
 	}
 	// Real IDs the customer turned on, when the service said so moments ago.

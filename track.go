@@ -13,7 +13,10 @@
 //   - It adds no waiting to the server's answer. While a call is under way it only keeps a copy
 //     of what goes by. Everything else happens afterwards, on a goroutine of its own: reading the
 //     request and the answer, working out the facts, and sending them.
-//   - It never changes the request, the answer, or a panic of the server.
+//   - It never changes the request, the answer, or a panic of the server. The one exception is
+//     what the switches in the Mind the Dragons app add, which the customer's own code has to
+//     allow first with AllowAppSwitches (see switches.go). Without it, nothing in this package
+//     touches a request or an answer.
 //   - It reads inputs and outputs only in memory, on the customer's server, to work out facts:
 //     which tool, whether the call was rejected, and which input was not valid. Only those facts
 //     are sent. By default no value is sent. What a tool sends back is never sent.
@@ -25,8 +28,10 @@ package mindthedragons
 import (
 	"bytes"
 	"container/list"
+	"context"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +47,8 @@ const (
 	maxWaitingWork = 2000
 	// How many connections' AI app names are remembered.
 	maxRememberedApps = 2000
+	// With the switches allowed, a request up to this size is read before the server runs. A larger one is passed on as it arrived.
+	maxSwitchRequest = 1024 * 1024
 )
 
 // Options are the settings of the one line. They are the same for every kind of server.
@@ -68,8 +75,13 @@ type Options struct {
 	// working". It is given a tool's answer as MCP writes it, and says whether the job is not
 	// finished yet. Not needed for servers that use MCP's own tasks.
 	StillWorking func(answer map[string]any, tool string) bool
+	// AllowAppSwitches allows the switches in the Mind the Dragons app that add an input or a
+	// tool to this server: likes, reasons for calls, AI model name, what is missing and feedback.
+	// Each is turned on and off in the app. Without it nothing ever touches a request or an answer.
+	AllowAppSwitches bool
 	// NeverSendValues makes sure no value an agent sends and no error message ever leaves this
-	// server, whatever is turned on in the Mind the Dragons app.
+	// server, whatever is turned on in the Mind the Dragons app. It also rules out the switches
+	// that add an input or a tool.
 	NeverSendValues bool
 	// NeverSendRealIDs makes sure no ID ever leaves this server unscrambled.
 	NeverSendRealIDs bool
@@ -139,6 +151,57 @@ func recorderFor(options Options) *Recorder {
 	return recorder
 }
 
+// core is what the one line needs for one server, however that server is reached.
+type core struct {
+	options  *Options
+	recorder *Recorder
+	tools    *knownTools
+	// switches says whether the customer's code allows the switches that change what agents see.
+	switches bool
+}
+
+func newCore(options Options) *core {
+	recorder := recorderFor(options)
+	switches := options.AllowAppSwitches && !options.NeverSendValues
+	given := options.Tools
+	if switches && given != nil {
+		given = ownTools(given)
+	}
+	c := &core{options: &options, recorder: recorder, tools: newKnownTools(recorder, given), switches: switches}
+	if switches {
+		// What an earlier start of this server knew about the switches is read at once.
+		recorder.useMemory(memoryFolderFor(), options.Endpoint)
+	}
+	// A server that allows the switches asks at once what is turned on, on the Hatchling's
+	// goroutine, so that it knows before an AI app asks for the list of tools.
+	c.hear()
+	return c
+}
+
+// hear has the ingest service asked, on the Hatchling's goroutine, what is turned on in the app.
+// The recorder asks only when it has not heard or asked for a while. Nothing waits for it.
+func (c *core) hear() {
+	defer func() { _ = recover() }()
+	if c.switches && c.recorder.refreshIsDue() {
+		later(c.recorder.refresh)
+	}
+}
+
+// finish records one call or one report, on the Hatchling's goroutine. Returns whether anything was noted.
+func (c *core) finish(seen callSeen, taken map[string]any, told *report) bool {
+	if told != nil {
+		// The agent got the answer of an added tool. What it reported says who sent it, the way a call does.
+		facts := callFacts{Call: Call{Time: seen.calledAt, UserAgent: seen.userAgent, Identity: seen.identity}}
+		facts.vendorClient = seen.vendorClient
+		facts.Client, facts.chat, facts.chatSource = sentBy(seen.params, seen.client)
+		facts.switches, facts.modelText = true, taken["model"]
+		c.recorder.report(told.text, told.kind, facts)
+		return true
+	}
+	seen.switches, seen.taken = c.switches, taken
+	return recordCall(c.recorder, c.tools, c.options, seen)
+}
+
 // Track wraps the HTTP handler of an MCP server, and hands back a handler that behaves exactly
 // like it. It works with any Go MCP server that is reached over HTTP, whichever package it is
 // made with. Wrap the MCP handler itself, inside your own sign-in middleware, so that Identify is
@@ -149,15 +212,12 @@ func Track(handler http.Handler, options Options) http.Handler {
 	if handler == nil || options.Key == "" || options.Endpoint == "" {
 		return handler
 	}
-	recorder := recorderFor(options)
-	return &trackedHandler{next: handler, options: &options, recorder: recorder, tools: newKnownTools(recorder, options.Tools)}
+	return &trackedHandler{next: handler, core: newCore(options)}
 }
 
 type trackedHandler struct {
-	next     http.Handler
-	options  *Options
-	recorder *Recorder
-	tools    *knownTools
+	next http.Handler
+	*core
 }
 
 func (h *trackedHandler) watched(r *http.Request) bool {
@@ -179,11 +239,15 @@ func (h *trackedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				seen = nil
 			}
 		}()
-		if h.watched(r) {
-			seen = &exchange{handler: h, request: r, started: time.Now(), writer: w}
-			if r.Body != nil {
-				r.Body = &keptBody{ReadCloser: r.Body, seen: seen}
-			}
+		if !h.watched(r) {
+			return
+		}
+		seen = &exchange{handler: h, request: r, started: time.Now(), writer: w, note: &note{}}
+		if h.switches {
+			h.hear()
+			seen.prepare()
+		} else if r.Body != nil {
+			r.Body = &keptBody{ReadCloser: r.Body, seen: seen}
 		}
 	}()
 	if seen == nil {
@@ -192,7 +256,62 @@ func (h *trackedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The server runs exactly as it would without us. If it panics, the panic passes through untouched.
 	defer seen.done()
-	h.next.ServeHTTP(seen, r)
+	h.next.ServeHTTP(seen, r.WithContext(context.WithValue(r.Context(), noteKey{}, seen.note)))
+	seen.completed = true
+}
+
+// ---- Who a call is for, said from inside a tool ----
+
+type noteKey struct{}
+
+// note is what a server's own code noted with Identify for the request that is under way.
+type note struct {
+	mu       sync.Mutex
+	identity *Identity
+}
+
+// Identify says who the call under way is for, from inside a tool: give it the context your tool
+// was called with. It only notes the IDs in memory. It adds no waiting and never panics. It adds
+// to what the Identify setting says, and wins where both name the same ID. It works when your
+// MCP package hands the request's context on to your tool. Where it does not, it does nothing.
+func Identify(ctx context.Context, identity Identity) {
+	defer func() { _ = recover() }()
+	if ctx == nil {
+		return
+	}
+	noted, ok := ctx.Value(noteKey{}).(*note)
+	if !ok || noted == nil {
+		return
+	}
+	noted.mu.Lock()
+	defer noted.mu.Unlock()
+	noted.identity = merged(noted.identity, &identity)
+}
+
+// merged adds what "more" says to what "base" says. "more" wins where both name the same ID.
+func merged(base, more *Identity) *Identity {
+	if more == nil {
+		return base
+	}
+	out := Identity{Other: map[string]string{}}
+	for _, one := range []*Identity{base, more} {
+		if one == nil {
+			continue
+		}
+		if one.User != "" {
+			out.User = one.User
+		}
+		if one.Account != "" {
+			out.Account = one.Account
+		}
+		if !one.UserCreated.IsZero() {
+			out.UserCreated = one.UserCreated
+		}
+		for name, value := range one.Other {
+			out.Other[name] = value
+		}
+	}
+	return &out
 }
 
 // keptBody passes the request's body on as the server reads it, and keeps a copy of what went by.
@@ -217,6 +336,8 @@ type exchange struct {
 	writer  http.ResponseWriter
 	started time.Time
 
+	note *note
+
 	mu           sync.Mutex
 	asked        bytes.Buffer
 	tooLarge     bool
@@ -226,6 +347,59 @@ type exchange struct {
 	answered     bytes.Buffer
 	answeredFull bool
 	recorded     bool
+
+	// What the switches noted about the request, and the answer while it is held back to be looked at.
+	switched    *asked
+	holding     bool
+	wroteHeader bool
+	held        bytes.Buffer
+	completed   bool
+}
+
+// prepare reads the request before the server runs, with the switches allowed, so that what a
+// switch added to a call can be taken out of it. The server reads the request too, so this adds
+// no waiting. A request that is too large to read is handed on as it arrived.
+func (e *exchange) prepare() {
+	r := e.request
+	if r.Body == nil {
+		return
+	}
+	rest := r.Body
+	body, err := io.ReadAll(io.LimitReader(rest, maxSwitchRequest+1))
+	if err != nil || len(body) > maxSwitchRequest {
+		r.Body = &joinedBody{Reader: io.MultiReader(bytes.NewReader(body), rest), Closer: rest}
+		e.tooLarge = true
+		return
+	}
+	next, noted := body, (*asked)(nil)
+	func() {
+		defer func() {
+			if recover() != nil {
+				next, noted = body, nil
+			}
+		}()
+		next, noted = prepare(body, e.handler.tools)
+	}()
+	e.switched = noted
+	if len(next) > maxRequestBytes {
+		e.tooLarge = true
+	} else {
+		e.asked.Write(next)
+	}
+	if len(next) != len(body) {
+		r.ContentLength = int64(len(next))
+		if r.Header.Get("Content-Length") != "" {
+			r.Header.Set("Content-Length", strconv.Itoa(len(next)))
+		}
+	}
+	r.Body = &joinedBody{Reader: bytes.NewReader(next), Closer: rest}
+	e.holding = noted.waits(e.handler.recorder.listed())
+}
+
+// joinedBody is a request body that is read from memory and closed where it came from.
+type joinedBody struct {
+	io.Reader
+	io.Closer
 }
 
 func (e *exchange) took(piece []byte) {
@@ -247,11 +421,29 @@ func (e *exchange) took(piece []byte) {
 func (e *exchange) Header() http.Header { return e.writer.Header() }
 
 func (e *exchange) WriteHeader(status int) {
-	e.note(status)
+	e.note1(status)
+	if e.wroteHeader {
+		return
+	}
+	e.wroteHeader = true
+	// An answer is only ever changed when the server sent it as plain JSON or as a stream, not
+	// packed, and with a status that says the request itself was taken: 200, or the 400 or 404
+	// some servers give a call to a tool they do not have. Anything else goes out as it is.
+	if e.holding {
+		encoding := strings.ToLower(e.writer.Header().Get("Content-Encoding"))
+		if (encoding != "" && encoding != "identity") || !(status == http.StatusOK || (!e.stream && (status == http.StatusBadRequest || status == http.StatusNotFound))) {
+			e.holding = false
+		}
+	}
+	// An answer that is looked at before it goes out, and is not a stream, is sent whole at the
+	// end, so its first line waits until then. Everything else goes out at once.
+	if e.holding && !e.stream {
+		return
+	}
 	e.writer.WriteHeader(status)
 }
 
-func (e *exchange) note(status int) {
+func (e *exchange) note1(status int) {
 	defer func() { _ = recover() }()
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -264,15 +456,169 @@ func (e *exchange) note(status int) {
 }
 
 func (e *exchange) Write(piece []byte) (int, error) {
-	e.note(http.StatusOK)
-	// The answer goes out first.
-	n, err := e.writer.Write(piece)
-	e.gave(piece[:n])
-	return n, err
+	if !e.wroteHeader {
+		e.WriteHeader(http.StatusOK)
+	}
+	if !e.holding {
+		// The answer goes out first.
+		n, err := e.writer.Write(piece)
+		e.gave(piece[:n])
+		return n, err
+	}
+	// The answer is looked at first, and only then noted for the Hatchling's goroutine, so that
+	// what was done with it is known when that goroutine reads it.
+	err := e.hold(piece)
+	e.gave(piece)
+	if err != nil {
+		return 0, err
+	}
+	return len(piece), nil
+}
+
+// hold keeps a piece of an answer that is looked at before it goes out. A stream goes out event
+// by event, each one as soon as it is complete. Anything else goes out whole at the end.
+func (e *exchange) hold(piece []byte) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = e.release()
+		}
+	}()
+	e.held.Write(piece)
+	if e.held.Len() > maxWatchedAnswer {
+		return e.release()
+	}
+	if !e.stream {
+		return nil
+	}
+	for e.holding {
+		end := eventEndIn(e.held.Bytes())
+		if end < 0 {
+			return nil
+		}
+		event := e.held.Next(end)
+		if _, err := e.writer.Write(e.adjustEvent(event)); err != nil {
+			return err
+		}
+		if e.switched.done() {
+			return e.release()
+		}
+	}
+	return nil
+}
+
+// release sends what is held as the server wrote it, and stops holding.
+func (e *exchange) release() error {
+	if !e.holding {
+		return nil
+	}
+	e.holding = false
+	if !e.stream {
+		e.writer.WriteHeader(e.statusOr200())
+	}
+	if e.held.Len() == 0 {
+		return nil
+	}
+	_, err := e.writer.Write(e.held.Bytes())
+	e.held.Reset()
+	return err
+}
+
+func (e *exchange) statusOr200() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.status == 0 {
+		return http.StatusOK
+	}
+	return e.status
+}
+
+// adjustEvent gives one event of a stream as it goes out: byte for byte as the server wrote it,
+// unless it is the answer to a request for the list of tools or to a call to an added tool.
+func (e *exchange) adjustEvent(event []byte) (out []byte) {
+	out = event
+	defer func() {
+		if recover() != nil {
+			out = event
+		}
+	}()
+	text := string(event)
+	ending := "\n"
+	if strings.Contains(text, "\r\n") {
+		ending = "\r\n"
+	} else if strings.Contains(text, "\r") {
+		ending = "\r"
+	}
+	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n"), "\n")
+	var data []string
+	for _, line := range lines {
+		if rest, ok := strings.CutPrefix(line, "data:"); ok {
+			data = append(data, strings.TrimPrefix(rest, " "))
+		}
+	}
+	if len(data) == 0 {
+		return event
+	}
+	payload := []byte(strings.Join(data, "\n"))
+	h := e.handler
+	next, changed := e.switched.adjust(payload, h.recorder.listed(), h.tools, h.recorder.knownOff)
+	if !changed {
+		return event
+	}
+	var written []string
+	placed := false
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "data:") {
+			written = append(written, line)
+		} else if !placed {
+			written = append(written, "data: "+string(next))
+			placed = true
+		}
+	}
+	return []byte(strings.Join(written, ending))
+}
+
+// eventEndIn says where the first event of an event stream ends: just after its empty line. -1 when it has not all arrived.
+func eventEndIn(text []byte) int {
+	for at := 0; at < len(text); at++ {
+		sign := text[at]
+		if sign != '\n' && sign != '\r' {
+			continue
+		}
+		// The end of a line: a line feed, a carriage return, or the two together.
+		next := at + 1
+		if sign == '\r' {
+			if next >= len(text) {
+				return -1
+			}
+			if text[next] == '\n' {
+				next++
+			}
+		}
+		if next >= len(text) {
+			return -1
+		}
+		if text[next] == '\n' {
+			return next + 1
+		}
+		if text[next] == '\r' {
+			if next+1 >= len(text) {
+				return -1
+			}
+			if text[next+1] == '\n' {
+				return next + 2
+			}
+			return next + 1
+		}
+		at = next - 1
+	}
+	return -1
 }
 
 // Flush passes a flush on, which a server that streams its answer needs.
 func (e *exchange) Flush() {
+	if e.holding && !e.stream {
+		return
+	}
 	if flusher, ok := e.writer.(http.Flusher); ok {
 		flusher.Flush()
 	}
@@ -280,6 +626,49 @@ func (e *exchange) Flush() {
 
 // Unwrap gives the writer underneath, so that http.ResponseController reaches everything else it offers.
 func (e *exchange) Unwrap() http.ResponseWriter { return e.writer }
+
+// send sends an answer that was held back whole: as the server wrote it, unless it holds the
+// answer to a request for the list of tools or to a call to an added tool.
+func (e *exchange) send() {
+	if !e.holding {
+		return
+	}
+	e.holding = false
+	body := e.held.Bytes()
+	if e.stream {
+		// What is left of a stream is an event that never ended. It goes out as it is.
+		if len(body) > 0 {
+			_, _ = e.writer.Write(body)
+		}
+		return
+	}
+	status := e.statusOr200()
+	func() {
+		defer func() { _ = recover() }()
+		if !strings.Contains(strings.ToLower(e.writer.Header().Get("Content-Type")), "json") || len(bytes.TrimSpace(body)) == 0 {
+			return
+		}
+		h := e.handler
+		on := h.recorder.listed()
+		if status != http.StatusOK {
+			// A server that refused the request lists nothing. Only the refusal of a call to an added tool is looked at.
+			on = switchesOn{}
+		}
+		next, changed := e.switched.adjust(bytes.TrimSpace(body), on, h.tools, h.recorder.knownOff)
+		if !changed {
+			return
+		}
+		if e.writer.Header().Get("Content-Length") != "" {
+			e.writer.Header().Set("Content-Length", strconv.Itoa(len(next)))
+		}
+		// The agent gets the answer of the added tool, so the request counts as taken.
+		body, status = next, http.StatusOK
+	}()
+	e.writer.WriteHeader(status)
+	if len(body) > 0 {
+		_, _ = e.writer.Write(body)
+	}
+}
 
 func (e *exchange) gave(piece []byte) {
 	defer func() { _ = recover() }()
@@ -308,6 +697,9 @@ func (e *exchange) gave(piece []byte) {
 func (e *exchange) done() {
 	// A panic of the server passes through untouched. What it wrote before is still looked at.
 	finished := time.Now()
+	if e.completed {
+		e.send()
+	}
 	later(func() { e.look(finished, true) })
 }
 
@@ -407,7 +799,11 @@ func (e *exchange) look(finished time.Time, last bool) {
 	var identity *Identity
 	for _, message := range calls {
 		if message["method"] == "tools/call" {
-			identity = whoIs(h.options, e.request)
+			// What the setting says, then what the tool's own code noted. The note wins.
+			e.note.mu.Lock()
+			noted := e.note.identity
+			e.note.mu.Unlock()
+			identity = merged(whoIs(h.options, e.request), noted)
 			break
 		}
 	}
@@ -422,14 +818,15 @@ func (e *exchange) look(finished time.Time, last bool) {
 		rpcError, _ := answer["error"].(map[string]any)
 		if message["method"] == "tools/list" {
 			if result != nil {
-				h.tools.learn(params, result)
+				h.tools.learn(params, result, inputOrders(answeredBytes, stream))
 			}
 			continue
 		}
-		if recordCall(h.recorder, h.tools, h.options, callSeen{
+		taken, told := e.switched.about(idKey(message["id"]))
+		if h.finish(callSeen{
 			params: params, result: result, rpcError: rpcError, duration: finished.Sub(e.started), calledAt: e.started,
 			userAgent: headers.Get("User-Agent"), vendorClient: headers.Get("X-Anthropic-Client"), serverAddress: address, client: client, identity: identity,
-		}) {
+		}, taken, told) {
 			recorded = true
 		}
 	}
@@ -513,3 +910,6 @@ func rememberedApp(session string) string {
 	}
 	return ""
 }
+
+// memoryFolderFor gives the folder the switches are remembered in. Tests put it elsewhere.
+var memoryFolderFor = memoryFolder
