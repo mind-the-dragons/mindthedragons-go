@@ -122,7 +122,9 @@ func (s *stdioSession) took(line []byte) (out []byte) {
 		}
 	}
 	kept := bytes.Clone(text)
-	later(func() { s.sawRequest(kept, noted, started) })
+	if !later(len(kept), func() { s.sawRequest(kept, noted, started) }) && bytes.Contains(kept, []byte(`"tools/call"`)) {
+		s.recorder.lost()
+	}
 	return out
 }
 
@@ -235,7 +237,9 @@ func (s *stdioSession) gave(line []byte) (out []byte) {
 		s.held = append(still, s.held[len(held):]...)
 		s.mu.Unlock()
 	}
-	later(func() { s.sawAnswer(kept, finished) })
+	if !later(len(kept), func() { s.sawAnswer(kept, finished) }) && (bytes.Contains(kept, []byte(`"result"`)) || bytes.Contains(kept, []byte(`"error"`))) {
+		s.recorder.lost()
+	}
 	return out
 }
 

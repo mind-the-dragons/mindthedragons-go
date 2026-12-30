@@ -49,13 +49,16 @@ func memoryFolder() string {
 // knew. It is called once, when the server is given to the one line, never during a call.
 func (r *Recorder) useMemory(folder string, endpoint string) {
 	defer func() { _ = recover() }()
-	if folder == "" || r.noValues {
+	if folder == "" {
 		return
 	}
 	// The name holds a fingerprint of the server's key, so that it cannot be guessed and holds nothing of the key.
 	sum := sha256.Sum256([]byte("mindthedragons-settings-v1\n" + endpoint + "\n" + r.key))
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.noValues {
+		return
+	}
 	r.memoryFile = filepath.Join(folder, "switches-"+hex.EncodeToString(sum[:16])+".json")
 	if r.known {
 		return

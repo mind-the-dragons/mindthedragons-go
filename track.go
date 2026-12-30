@@ -27,6 +27,9 @@ package mindthedragons
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"container/list"
 	"context"
 	"io"
@@ -43,8 +46,10 @@ const (
 	maxWatchedAnswer = 2 * 1024 * 1024
 	// The customer's Identify may take this long. After that the call is recorded without IDs.
 	identifyWithin = 2 * time.Second
-	// At most this many pieces of work wait for the Hatchling's goroutine. Past that, new ones are dropped.
-	maxWaitingWork = 2000
+	// At most this many pieces of work wait for the Hatchling's goroutine, and they hold at most this
+	// many bytes of requests and answers. Past that, new ones are dropped and counted.
+	maxWaitingWork  = 2000
+	maxWaitingBytes = 32 * 1024 * 1024
 	// How many connections' AI app names are remembered.
 	maxRememberedApps = 2000
 	// With the switches allowed, a request up to this size is read before the server runs. A larger one is passed on as it arrived.
@@ -96,37 +101,72 @@ type Options struct {
 
 // ---- The Hatchling's own goroutine ----
 
+// job is one piece of work, and how many bytes of requests and answers it holds on to.
+type job struct {
+	run  func()
+	size int
+}
+
 var (
-	work        = make(chan func(), maxWaitingWork)
-	workStarted sync.Once
-	workWaiting sync.WaitGroup
+	workMu      sync.Mutex
+	work        []job
+	workBytes   int
+	workRunning bool
 )
 
-// later hands a piece of work to the Hatchling's goroutine. Fast, and never blocks: when too much waits, the work is dropped.
-func later(job func()) {
-	workStarted.Do(func() {
-		go func() {
-			for job := range work {
-				func() {
-					defer workWaiting.Done()
-					// A problem in our code must never reach the customer's server.
-					defer func() { _ = recover() }()
-					job()
-				}()
-			}
-		}()
-	})
-	workWaiting.Add(1)
-	select {
-	case work <- job:
-	default:
-		workWaiting.Done()
+// later hands a piece of work to the Hatchling's goroutine. Fast, and never blocks. False when too
+// much waits: the work is then dropped.
+func later(size int, run func()) bool {
+	workMu.Lock()
+	defer workMu.Unlock()
+	if len(work) >= maxWaitingWork || workBytes+size > maxWaitingBytes {
+		return false
+	}
+	addWork(job{run: run, size: size})
+	return true
+}
+
+// addWork puts a piece of work at the end of the list. It is called with workMu held.
+func addWork(next job) {
+	work = append(work, next)
+	workBytes += next.size
+	if !workRunning {
+		workRunning = true
+		go doWork()
 	}
 }
 
-// drainWork waits until the work that waits is done.
+// doWork does what waits, one piece at a time, and ends when nothing is left.
+func doWork() {
+	for {
+		workMu.Lock()
+		if len(work) == 0 {
+			work, workRunning = nil, false
+			workMu.Unlock()
+			return
+		}
+		next := work[0]
+		work[0] = job{}
+		work = work[1:]
+		workMu.Unlock()
+		func() {
+			// A problem in our code must never reach the customer's server.
+			defer func() { _ = recover() }()
+			next.run()
+		}()
+		workMu.Lock()
+		workBytes -= next.size
+		workMu.Unlock()
+	}
+}
+
+// drainWork waits until everything that waits now is done. What is added in the meantime is not waited for.
 func drainWork() {
-	workWaiting.Wait()
+	done := make(chan struct{})
+	workMu.Lock()
+	addWork(job{run: func() { close(done) }})
+	workMu.Unlock()
+	<-done
 }
 
 // ---- The one line ----
@@ -139,8 +179,10 @@ var (
 func recorderFor(options Options) *Recorder {
 	trackedMu.Lock()
 	defer trackedMu.Unlock()
-	id := options.Endpoint + "\n" + options.Key
+	// IDs that are scrambled with another secret are sent by a recorder of their own.
+	id := options.Endpoint + "\n" + options.Key + "\n" + options.IDSecret
 	if recorder, ok := tracked[id]; ok {
+		recorder.restrict(options.NeverSendValues, options.NeverSendRealIDs, options.NeverSendAddress)
 		return recorder
 	}
 	recorder := newRecorder(RecorderOptions{
@@ -183,7 +225,7 @@ func newCore(options Options) *core {
 func (c *core) hear() {
 	defer func() { _ = recover() }()
 	if c.switches && c.recorder.refreshIsDue() {
-		later(c.recorder.refresh)
+		later(0, c.recorder.refresh)
 	}
 }
 
@@ -344,8 +386,10 @@ type exchange struct {
 	status       int
 	stream       bool
 	session      string
+	packed       string
 	answered     bytes.Buffer
 	answeredFull bool
+	answeredAt   time.Time
 	recorded     bool
 
 	// What the switches noted about the request, and the answer while it is held back to be looked at.
@@ -421,6 +465,11 @@ func (e *exchange) took(piece []byte) {
 func (e *exchange) Header() http.Header { return e.writer.Header() }
 
 func (e *exchange) WriteHeader(status int) {
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols && !e.wroteHeader {
+		// Word sent ahead of the answer, such as "early hints". The answer itself still comes.
+		e.writer.WriteHeader(status)
+		return
+	}
 	e.note1(status)
 	if e.wroteHeader {
 		return
@@ -453,6 +502,7 @@ func (e *exchange) note1(status int) {
 	e.status = status
 	e.stream = strings.Contains(strings.ToLower(e.writer.Header().Get("Content-Type")), "text/event-stream")
 	e.session = cut(e.writer.Header().Get("Mcp-Session-Id"), 200)
+	e.packed = strings.ToLower(strings.TrimSpace(e.writer.Header().Get("Content-Encoding")))
 }
 
 func (e *exchange) Write(piece []byte) (int, error) {
@@ -677,6 +727,8 @@ func (e *exchange) gave(piece []byte) {
 		e.mu.Unlock()
 		return
 	}
+	finished := time.Now()
+	e.answeredAt = finished
 	if !e.answeredFull {
 		if e.answered.Len()+len(piece) > maxWatchedAnswer {
 			e.answeredFull = true
@@ -687,10 +739,11 @@ func (e *exchange) gave(piece []byte) {
 	// A server may keep a streamed answer open after the result has been sent. The call is over
 	// when the result arrives, so a piece of the stream that can hold a result is looked at then.
 	look := e.stream && (bytes.Contains(piece, []byte(`"result"`)) || bytes.Contains(piece, []byte(`"error"`)))
+	size := e.asked.Len() + e.answered.Len()
 	e.mu.Unlock()
 	if look {
-		finished := time.Now()
-		later(func() { e.look(finished, false) })
+		// When too much waits, the call is looked at when the answer is over.
+		later(size, func() { e.look(finished, false) })
 	}
 }
 
@@ -700,7 +753,20 @@ func (e *exchange) done() {
 	if e.completed {
 		e.send()
 	}
-	later(func() { e.look(finished, true) })
+	e.mu.Lock()
+	if e.recorded || e.tooLarge {
+		e.mu.Unlock()
+		return
+	}
+	if e.stream && e.packed != "" && !e.answeredAt.IsZero() {
+		// Nobody can see in a packed stream when the result went by. Its last piece is the closest.
+		finished = e.answeredAt
+	}
+	size, isCall := e.asked.Len()+e.answered.Len(), bytes.Contains(e.asked.Bytes(), []byte(`"tools/call"`))
+	e.mu.Unlock()
+	if !later(size, func() { e.look(finished, true) }) && isCall {
+		e.handler.recorder.lost()
+	}
 }
 
 // look runs on the Hatchling's goroutine.
@@ -714,8 +780,11 @@ func (e *exchange) look(finished time.Time, last bool) {
 	}
 	askedBytes := bytes.Clone(e.asked.Bytes())
 	answeredBytes := bytes.Clone(e.answered.Bytes())
-	status, stream, session := e.status, e.stream, e.session
+	status, stream, session, packed := e.status, e.stream, e.session, e.packed
 	e.mu.Unlock()
+	if packed != "" {
+		answeredBytes = unpack(answeredBytes, packed)
+	}
 	// settle marks the exchange as dealt with. False when another look got there first.
 	settle := func() bool {
 		e.mu.Lock()
@@ -833,6 +902,30 @@ func (e *exchange) look(finished time.Time, last bool) {
 	if recorded {
 		h.recorder.sendSoon()
 	}
+}
+
+// unpack gives a packed answer as it was before it was packed: at most as much of it as is looked
+// at of any other answer. An answer that cannot be unpacked comes back as it is.
+func unpack(answer []byte, packed string) []byte {
+	var text []byte
+	switch packed {
+	case "gzip", "x-gzip":
+		// What was read before an error is kept: a stream that was cut off has no proper end.
+		if from, err := gzip.NewReader(bytes.NewReader(answer)); err == nil {
+			text, _ = io.ReadAll(io.LimitReader(from, maxWatchedAnswer))
+		}
+	case "deflate":
+		if from, err := zlib.NewReader(bytes.NewReader(answer)); err == nil {
+			text, _ = io.ReadAll(io.LimitReader(from, maxWatchedAnswer))
+		} else if bare, err := io.ReadAll(io.LimitReader(flate.NewReader(bytes.NewReader(answer)), maxWatchedAnswer)); err == nil {
+			// Some servers leave out the wrapping around it.
+			text = bare
+		}
+	}
+	if len(text) == 0 {
+		return answer
+	}
+	return text
 }
 
 // whoIs asks the customer's Identify who a call is for. It runs after the answer has gone out. A

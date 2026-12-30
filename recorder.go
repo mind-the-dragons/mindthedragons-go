@@ -47,7 +47,7 @@ import (
 const (
 	sdkName = "hatchling-go"
 	// Version is the version of this Hatchling.
-	Version = "0.2.0"
+	Version = "0.2.1"
 )
 
 // How a call ended.
@@ -503,6 +503,26 @@ func (r *Recorder) Paused() bool {
 	return r.now().Before(r.pausedUntil)
 }
 
+// lost counts a call that could not be looked at because too much was waiting.
+func (r *Recorder) lost() {
+	r.mu.Lock()
+	r.dropped++
+	r.mu.Unlock()
+}
+
+// restrict is for a second server that is given to the one line with the same key: what either one
+// says is never sent is never sent for both, from now on. Nothing is ever allowed again here.
+func (r *Recorder) restrict(noValues, noRealIDs, noAddress bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.noValues = r.noValues || noValues
+	r.noRealIDs = r.noRealIDs || noRealIDs
+	r.noAddress = r.noAddress || noAddress
+	if r.noAddress {
+		r.reachedAt = ""
+	}
+}
+
 func (r *Recorder) settingsAreFresh() bool {
 	return r.heard && r.now().Sub(r.turnedOnAt) <= settingsFresh
 }
@@ -938,7 +958,7 @@ func (r *Recorder) scramble(name, id string) string {
 // value goes through the filter for secrets.
 func (r *Recorder) valuesOf(item *queued) []map[string]any {
 	var out []map[string]any
-	if len(item.given) == 0 || !r.settingsAreFresh() {
+	if r.noValues || len(item.given) == 0 || !r.settingsAreFresh() {
 		return out
 	}
 	modes := r.turnedOn[item.facts.Tool]
@@ -1303,7 +1323,7 @@ func (r *Recorder) flush() {
 	}
 
 	r.mu.Lock()
-	fresh := r.settingsAreFresh()
+	fresh := r.settingsAreFresh() && !r.noValues
 	withIntent, withModel, withLike, withErrors := r.intentOn && fresh, r.modelOn && fresh, r.likeOn && fresh, r.errorsOn && fresh
 	var out []outgoing
 	for _, item := range batch {
@@ -1498,6 +1518,8 @@ func Flush(ctx context.Context) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		// A problem in our code must never reach the customer's server.
+		defer func() { _ = recover() }()
 		drainWork()
 		recordersMu.Lock()
 		recorders := append([]*Recorder(nil), allRecorders...)

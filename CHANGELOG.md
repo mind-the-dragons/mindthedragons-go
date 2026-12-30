@@ -1,5 +1,14 @@
 # Changes
 
+## 0.2.1
+
+- `Flush` can be called while calls are being served, and it stops waiting when its context ends.
+- The outcome of a call is now also recorded when your server packs its answers with gzip or deflate itself.
+- Word that your server sends ahead of its answer, such as "early hints", no longer changes how the answer is handled.
+- What waits to be looked at now also has a limit in size (32 MB), so a rush of large answers cannot fill your server's memory. Calls past that are not recorded.
+- An email address, a phone number or a card number is now also recognised when it is written with full-width letters, Arabic digits, other kinds of dashes or characters nobody sees. Bank account numbers are left out too.
+- Two servers in one program that use the same key follow the strictest settings of the two: what one of them never sends (`NeverSendValues`, `NeverSendRealIDs`, `NeverSendAddress`) is not sent for the other either.
+
 ## 0.2.0
 
 - `TrackStdio`, for a server that is not reached over HTTP, such as one over standard input and output.

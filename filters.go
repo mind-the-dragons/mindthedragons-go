@@ -119,6 +119,30 @@ func privateName(name string) bool {
 	return false
 }
 
+// plainRunes writes a text the way the patterns expect it, so that a number or an address cannot
+// pass because of the characters it is written with: full-width letters, signs and digits and
+// Arabic digits become the ordinary ones, every hyphen and dash becomes "-", and characters that
+// nobody sees are left out.
+func plainRunes(runes []rune) []rune {
+	out := make([]rune, 0, len(runes))
+	for _, r := range runes {
+		switch {
+		case r == 0xad, r == 0x200b, r == 0x2060, r == 0xfeff:
+			continue
+		case r >= 0xff01 && r <= 0xff5e:
+			r -= 0xfee0
+		case r >= 0x660 && r <= 0x669:
+			r -= 0x660 - '0'
+		case r >= 0x6f0 && r <= 0x6f9:
+			r -= 0x6f0 - '0'
+		case r >= 0x2010 && r <= 0x2015, r == 0x2212:
+			r = '-'
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // spaceLike says whether a character is a control character or any kind of space. Each run of
 // them becomes one plain space, so the patterns only ever meet " ".
 func spaceLike(r rune) bool {
@@ -251,11 +275,9 @@ func safeValue(name, value string) string {
 	if len(runes) > maxLookedAt {
 		runes = runes[:maxLookedAt]
 	}
+	runes = plainRunes(runes)
 	for i, r := range runes {
-		switch {
-		case r >= 0xFF01 && r <= 0xFF5E:
-			runes[i] = r - 0xFEE0 // Full-width letters and digits are read as the ordinary ones.
-		case spaceLike(r):
+		if spaceLike(r) {
 			runes[i] = ' '
 		}
 	}
@@ -288,6 +310,7 @@ func safeValue(name, value string) string {
 	// What passed the rules above can still be a sign-in made of plain letters. The word after
 	// "Basic" or "Bearer" is left out unless it is an ordinary word, and so is a word given with "=".
 	text = givenSecret.ReplaceAllString(withoutSignIn(text), "${1}="+leftOut)
+	text = bankAccount.ReplaceAllString(text, "[number]")
 	text = socialSec.ReplaceAllString(emailInText.ReplaceAllString(text, "[email]"), "[number]")
 	var out strings.Builder
 	last := 0
@@ -350,12 +373,7 @@ func safeReason(reason string) string {
 	if len(runes) > maxLookedAt {
 		runes = runes[:maxLookedAt]
 	}
-	for i, r := range runes {
-		if r >= 0xFF01 && r <= 0xFF5E {
-			runes[i] = r - 0xFEE0 // Full-width letters and digits are read as the ordinary ones.
-		}
-	}
-	text := directionMarks.ReplaceAllString(string(runes), "")
+	text := directionMarks.ReplaceAllString(string(plainRunes(runes)), "")
 	text = strings.Map(func(r rune) rune {
 		if spaceLike(r) {
 			return ' '
