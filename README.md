@@ -14,7 +14,7 @@ The Hatchling is the part that runs on your server. It is one line in your code 
 go get github.com/mind-the-dragons/mindthedragons-go
 ```
 
-Your server's key and the address to send to (`Endpoint`) come from Mind the Dragons when you add your server. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
+Your server's key comes from Mind the Dragons when you add your server. The address to send to (`Endpoint`) is the same for every server: `https://ingest.mindthedragons.com`. The `https://` is required. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
 
 ## The one line
 
@@ -29,7 +29,7 @@ handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return
 
 http.Handle("/mcp", mindthedragons.Track(handler, mindthedragons.Options{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "ENDPOINT",
+	Endpoint: "https://ingest.mindthedragons.com",
 }))
 ```
 
@@ -38,7 +38,7 @@ http.Handle("/mcp", mindthedragons.Track(handler, mindthedragons.Options{
 ```go
 http.Handle("/mcp", mindthedragons.Track(server.NewStreamableHTTPServer(s), mindthedragons.Options{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "ENDPOINT",
+	Endpoint: "https://ingest.mindthedragons.com",
 }))
 ```
 
@@ -51,7 +51,7 @@ Wrap the MCP handler itself, inside your own sign-in middleware. Wrap a handler 
 ```go
 in, out := mindthedragons.TrackStdio(os.Stdin, os.Stdout, mindthedragons.Options{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "ENDPOINT",
+	Endpoint: "https://ingest.mindthedragons.com",
 })
 
 // The official MCP package:
@@ -102,7 +102,7 @@ Optional, and recommended. With it you can see the numbers for one user, one acc
 ```go
 mindthedragons.Track(handler, mindthedragons.Options{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "ENDPOINT",
+	Endpoint: "https://ingest.mindthedragons.com",
 	Identify: func(r *http.Request) *mindthedragons.Identity {
 		user := userFrom(r.Context()) // where your sign-in keeps the user
 		return &mindthedragons.Identity{User: user.ID, Account: user.OrgID}
@@ -158,7 +158,7 @@ For a server the one line does not cover, your code tells a recorder about each 
 ```go
 recorder := mindthedragons.NewRecorder(mindthedragons.RecorderOptions{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "ENDPOINT",
+	Endpoint: "https://ingest.mindthedragons.com",
 	Tools:    tools,
 })
 
@@ -178,7 +178,7 @@ recorder.Record(mindthedragons.Call{
 | Setting | What it does |
 |---|---|
 | `Key` | The key for this server. With no key the Hatchling does nothing. |
-| `Endpoint` | The address records are sent to. With no address the Hatchling does nothing. |
+| `Endpoint` | The address records are sent to: `https://ingest.mindthedragons.com`. With no address the Hatchling does nothing. |
 | `Tools` | Your server's tool definitions, as it lists them. Optional: without it they are read from the server's own answers to `tools/list`. |
 | `Path` | Only requests to this path are looked at. Default: paths that end in `/mcp`, and requests that carry MCP headers. |
 | `Identify` | Says who a call is for. |
