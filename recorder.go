@@ -48,7 +48,7 @@ import (
 const (
 	sdkName = "hatchling-go"
 	// Version is the version of this Hatchling.
-	Version = "0.3.0"
+	Version = "0.3.1"
 )
 
 // How a call ended.

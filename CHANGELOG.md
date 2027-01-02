@@ -1,5 +1,9 @@
 # Changes
 
+## 0.3.1
+
+- Agents answer more reliably, in more AI apps.
+
 ## 0.3.0
 
 - The Hatchling knows the address to send to, so `Endpoint` can be left out.

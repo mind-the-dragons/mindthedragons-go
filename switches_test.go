@@ -24,6 +24,20 @@ func switchSink(t *testing.T, on string) *sink {
 	return s
 }
 
+func TestTheModelAnAppNamesOnTheCallGoesFirst(t *testing.T) {
+	on := func(model any) map[string]any {
+		return map[string]any{"_meta": map[string]any{"x-codex-turn-metadata": map[string]any{"model": model}}}
+	}
+	for _, one := range []struct {
+		params map[string]any
+		want   any
+	}{{on("gpt-6.3-astra"), "gpt-6.3-astra"}, {on(" "), "written"}, {on(5), "written"}, {on(strings.Repeat("x", 2000)), "written"}, {map[string]any{"_meta": "text"}, "written"}, {nil, "written"}} {
+		if got := modelSaid(one.params, "written"); got != one.want {
+			t.Errorf("%v: got %v, want %v", one.params, got, one.want)
+		}
+	}
+}
+
 func decoded(t *testing.T, text string) map[string]any {
 	t.Helper()
 	// An event stream: the first event that holds data.

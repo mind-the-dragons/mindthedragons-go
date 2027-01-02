@@ -213,6 +213,17 @@ func sentBy(params map[string]any, connected string) (client, chat, chatSource s
 	return client, "", ""
 }
 
+// modelSaid is the name of the model that made a call. An app that names its model on the call
+// itself knows it for certain, so that name goes before the one the agent wrote. Only that name is read.
+func modelSaid(params map[string]any, written any) any {
+	meta, _ := params["_meta"].(map[string]any)
+	turn, _ := meta["x-codex-turn-metadata"].(map[string]any)
+	if named, ok := turn["model"].(string); ok && len(named) <= 1024 && strings.TrimSpace(named) != "" {
+		return named
+	}
+	return written
+}
+
 // taskOutcome reads MCP's own way for a server to say "this is a long job": the answer is a
 // task, not the tool's result. Empty for any other answer.
 func taskOutcome(result map[string]any) string {
@@ -726,7 +737,7 @@ func recordCall(recorder *Recorder, tools *knownTools, options *Options, seen ca
 		// With the switches allowed, the recorder marks the call and sends what the agent added,
 		// but only what the service says the customer has turned on in the app.
 		facts.switches = true
-		facts.intentText, facts.modelText, facts.likeText = seen.taken["intent"], seen.taken["model"], seen.taken["like"]
+		facts.intentText, facts.modelText, facts.likeText = seen.taken["intent"], modelSaid(seen.params, seen.taken["model"]), seen.taken["like"]
 	}
 	recorder.record(facts)
 	return true

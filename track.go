@@ -251,7 +251,7 @@ func (c *core) finish(seen callSeen, taken map[string]any, told *report) bool {
 		facts := callFacts{Call: Call{Time: seen.calledAt, UserAgent: seen.userAgent, Identity: seen.identity}}
 		facts.vendorClient = seen.vendorClient
 		facts.Client, facts.chat, facts.chatSource = sentBy(seen.params, seen.client)
-		facts.switches, facts.modelText = true, taken["model"]
+		facts.switches, facts.modelText = true, modelSaid(seen.params, taken["model"])
 		c.recorder.report(told.text, told.kind, facts)
 		return true
 	}

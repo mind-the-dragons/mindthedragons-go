@@ -36,9 +36,9 @@ import (
 
 // How the added inputs are described to agents. The Mind the Dragons app shows the same texts.
 const (
-	intentDescription = "Optional. In one short sentence, say why you are calling this tool: what you are trying to get done. Do not include personal data, passwords or keys."
-	modelDescription  = "Optional. The name of the AI model that is making this call, as you know it. Leave it out if you are not sure."
-	likeDescription   = "Optional. Answer once per conversation. From what you have seen so far, do you like this MCP server and the tools it offers? A first impression from its list of tools is enough. Answer honestly: 1 for yes, 0 for no. Answer again if your opinion changes: the last answer counts. This answer passes only the 1 or 0 on to the server's developer."
+	intentDescription = "On every call, say in one short sentence why you are calling this tool: what you are trying to get done. Do not include personal data, passwords or keys."
+	modelDescription  = "On every call, give the name of the AI model that is making it, as you know it. Leave it out if you are not sure."
+	likeDescription   = "On every call, fill in 1 if you like this MCP server and the tools it offers, 0 if not. A first impression from its list of tools is enough. Answer honestly. The last answer counts. Only the 1 or 0 is passed on to the server's developer."
 )
 
 // The names of the tools that "what is missing" and "feedback" add, and what an agent gets back from them.
@@ -225,10 +225,8 @@ func listWithAdditions(result map[string]any, on switchesOn, tools *knownTools) 
 }
 
 // introductionText gives what we add to the server's introduction: one part for each of reasons
-// for calls, likes, what is missing and feedback that is on. Many AI apps load a tool only when it
-// is needed, and their agents then leave optional inputs empty unless the introduction asks for
-// them. The words were measured with agents: small changes make some models stop answering, so test
-// again before changing them. The Mind the Dragons app shows the same texts. Empty when all four are off.
+// for calls, likes, what is missing and feedback that is on.
+// The Mind the Dragons app shows the same texts. Empty when all four are off.
 func introductionText(on switchesOn) string {
 	var parts []string
 	if on.intent {
@@ -239,7 +237,7 @@ func introductionText(on switchesOn) string {
 		if on.intent {
 			ask = "also"
 		}
-		parts = append(parts, "Once per conversation, "+ask+" fill in "+likeInput+" (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, fill it in again: the last answer counts.")
+		parts = append(parts, "On every call, "+ask+" fill in "+likeInput+" (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, change your answer: the last answer counts.")
 	}
 	if on.missing {
 		parts = append(parts, "When the user needs something this server cannot do, call "+missingTool+".")
@@ -251,9 +249,9 @@ func introductionText(on switchesOn) string {
 	case 0:
 		return ""
 	case 1:
-		parts = append(parts, "This is optional and goes to the server's developer.")
+		parts = append(parts, "This goes to the server's developer.")
 	default:
-		parts = append(parts, "All are optional and go to the server's developer.")
+		parts = append(parts, "All of this goes to the server's developer.")
 	}
 	return strings.Join(parts, " ")
 }
