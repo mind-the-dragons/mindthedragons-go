@@ -14,7 +14,7 @@ The Hatchling is the part that runs on your server. It is one line in your code 
 go get github.com/mind-the-dragons/mindthedragons-go
 ```
 
-Your server's key comes from Mind the Dragons when you add your server. The address to send to (`Endpoint`) is the same for every server: `https://ingest.mindthedragons.com`. The `https://` is required. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
+Your server's key comes from Mind the Dragons when you add your server. That is all the Hatchling needs: it knows the address to send to. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
 
 ## The one line
 
@@ -29,7 +29,6 @@ handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return
 
 http.Handle("/mcp", mindthedragons.Track(handler, mindthedragons.Options{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "https://ingest.mindthedragons.com",
 }))
 ```
 
@@ -38,7 +37,6 @@ http.Handle("/mcp", mindthedragons.Track(handler, mindthedragons.Options{
 ```go
 http.Handle("/mcp", mindthedragons.Track(server.NewStreamableHTTPServer(s), mindthedragons.Options{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "https://ingest.mindthedragons.com",
 }))
 ```
 
@@ -51,7 +49,6 @@ Wrap the MCP handler itself, inside your own sign-in middleware. Wrap a handler 
 ```go
 in, out := mindthedragons.TrackStdio(os.Stdin, os.Stdout, mindthedragons.Options{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "https://ingest.mindthedragons.com",
 })
 
 // The official MCP package:
@@ -102,7 +99,6 @@ Optional, and recommended. With it you can see the numbers for one user, one acc
 ```go
 mindthedragons.Track(handler, mindthedragons.Options{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "https://ingest.mindthedragons.com",
 	Identify: func(r *http.Request) *mindthedragons.Identity {
 		user := userFrom(r.Context()) // where your sign-in keeps the user
 		return &mindthedragons.Identity{User: user.ID, Account: user.OrgID}
@@ -145,7 +141,7 @@ Some things are turned on in the Mind the Dragons app, with no change to your co
 
 **What agents see.** "Likes", "Reasons for calls", "What is missing", "Feedback" and "AI model name" add an optional input or a tool to your server, so your code has to allow them first, once, with `AllowAppSwitches: true`. Without it nothing in the Hatchling ever touches a request or an answer. With it:
 
-1. While a switch is on in the app, your server's list of tools goes out with what the switch adds.
+1. While a switch is on in the app, your server's list of tools goes out with what the switch adds. While "Likes", "Reasons for calls", "What is missing" or "Feedback" is on, your server's introduction (`instructions`) also has a short text that asks agents for it, after your own opening lines. Your own text is not changed.
 2. What a switch adds to a call is taken out before your server sees the call. A request with nothing of ours in it reaches your server byte for byte.
 3. A call to an added tool goes to your server first, so your own sign-in still decides who gets an answer. Your server has no such tool and says so, and only then does the agent get the added tool's answer. An answer in which your server refuses the request for another reason goes out as it is.
 4. It never waits on the network. Everything it adds has a name that starts with `mindthedragons_`. A tool that has an input of the same name itself is left alone.
@@ -158,7 +154,6 @@ For a server the one line does not cover, your code tells a recorder about each 
 ```go
 recorder := mindthedragons.NewRecorder(mindthedragons.RecorderOptions{
 	Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-	Endpoint: "https://ingest.mindthedragons.com",
 	Tools:    tools,
 })
 
@@ -178,7 +173,7 @@ recorder.Record(mindthedragons.Call{
 | Setting | What it does |
 |---|---|
 | `Key` | The key for this server. With no key the Hatchling does nothing. |
-| `Endpoint` | The address records are sent to: `https://ingest.mindthedragons.com`. With no address the Hatchling does nothing. |
+| `Endpoint` | Optional. The address records are sent to. Without it that is `https://ingest.mindthedragons.com`. Records always go out over `https://`, also when the address is given without it or with `http://`. Only a stand-in on the same computer (`localhost`) is reached over `http://`. An address that cannot be used is mentioned once in the server's log, and nothing is sent. |
 | `Tools` | Your server's tool definitions, as it lists them. Optional: without it they are read from the server's own answers to `tools/list`. |
 | `Path` | Only requests to this path are looked at. Default: paths that end in `/mcp`, and requests that carry MCP headers. |
 | `Identify` | Says who a call is for. |
@@ -201,7 +196,7 @@ Go 1.22 or later. It is tested with `github.com/modelcontextprotocol/go-sdk` 1.9
 2. A failed call is recorded only once your server's tools are known, from its answer to `tools/list` or from `Tools`.
 3. A request of more than 256 KB is not recorded. An answer is read up to 2 MB.
 4. With the switches allowed, an answer is only changed when your server sends it as plain JSON or as an event stream, not packed, and a request of more than 1 MB is handed on as it arrived.
-5. A request or a list of tools that is changed is written out again as JSON. Its numbers stay as they were written. The order of the names inside it can change.
+5. A request, a list of tools or an introduction that is changed is written out again as JSON. Its numbers stay as they were written. The order of the names inside it can change.
 6. It does not promise that every record arrives. Call `mindthedragons.Flush(ctx)` before your program ends to send what still waits in memory.
 
 ## Working on the Hatchling

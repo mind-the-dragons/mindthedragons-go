@@ -23,10 +23,11 @@ const maxStdioLine = 1024 * 1024
 // place of standard input and output.
 //
 // A server over standard input and output has no HTTP request: Identify is called with nil.
-// With no key or no endpoint it hands back what it was given.
+// With no key it hands back what it was given.
 func TrackStdio(in io.Reader, out io.Writer, options Options) (io.ReadCloser, io.WriteCloser) {
 	reader, writer := asReadCloser(in), asWriteCloser(out)
-	if in == nil || out == nil || options.Key == "" || options.Endpoint == "" {
+	options, ready := readyToSend(options)
+	if in == nil || out == nil || !ready {
 		return reader, writer
 	}
 	session := &stdioSession{core: newCore(options), waiting: map[string]*stdioAsked{}}

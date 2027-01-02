@@ -32,6 +32,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -47,7 +48,7 @@ import (
 const (
 	sdkName = "hatchling-go"
 	// Version is the version of this Hatchling.
-	Version = "0.2.1"
+	Version = "0.3.0"
 )
 
 // How a call ended.
@@ -270,8 +271,9 @@ type Recorder struct {
 
 // RecorderOptions are the settings of a Recorder.
 type RecorderOptions struct {
-	// Key is the key for this server, and Endpoint the address records are sent to. With either one empty the recorder does nothing.
-	Key      string
+	// Key is the key for this server. With no key the recorder does nothing.
+	Key string
+	// Endpoint is the address records are sent to. Leave it out: the usual address is then used.
 	Endpoint string
 	// Tools is the server's list of tools, exactly as it gives it to AI apps.
 	Tools []Tool
@@ -305,15 +307,66 @@ func NewRecorder(options RecorderOptions) *Recorder {
 	return recorder
 }
 
+// defaultEndpoint is where records go when the customer's code gives no address. It is the same for every server.
+const defaultEndpoint = "https://ingest.mindthedragons.com"
+
+// endpointParts reads an address. Both cases are written out: a pattern that ignores case takes a
+// few other letters for "k" and "s".
+var endpointParts = regexp.MustCompile(`\A(?:([Hh][Tt][Tt][Pp][Ss]?)://)?([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[::1\])(:[0-9]{1,5})?(/[A-Za-z0-9._~%/-]*)?\z`)
+
+// toldAboutEndpoint makes the log say only once that an address cannot be used.
+var toldAboutEndpoint sync.Once
+
+// cleanEndpoint gives the address to send to, made safe: "https://" is added when it is missing,
+// "http://" becomes "https://", and nothing given means the usual address. The key goes out with
+// every request, so it never travels unprotected. Only a stand-in on this same computer may be
+// reached over "http://".
+//
+// False for an address that cannot be used: then nothing is sent, and standard error says so once.
+// It never repeats what was given, because that could be the key, put in the wrong place. It never
+// writes to standard output: over stdio that is the connection to the AI app itself.
+func cleanEndpoint(given string) (string, bool) {
+	text := strings.TrimSpace(given)
+	if text == "" {
+		return defaultEndpoint, true
+	}
+	var parts []string
+	if len(text) <= 500 {
+		parts = endpointParts.FindStringSubmatch(text)
+	}
+	here := false
+	if parts != nil {
+		host := strings.ToLower(parts[2])
+		here = host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+	}
+	if parts == nil || (!here && !strings.Contains(parts[2], ".")) {
+		toldAboutEndpoint.Do(func() {
+			_, _ = fmt.Fprintln(os.Stderr, `Mind the Dragons: the "endpoint" setting is not a web address, so nothing is sent. Leave it out, or use `+defaultEndpoint)
+		})
+		return "", false
+	}
+	scheme, port := "https", parts[3]
+	if strings.EqualFold(parts[1], "http") {
+		if here {
+			scheme = "http"
+		} else if port == ":80" {
+			// Port 80 is the port of "http://". It means nothing once the address is "https://".
+			port = ""
+		}
+	}
+	return scheme + "://" + parts[2] + port + strings.TrimRight(parts[4], "/"), true
+}
+
 func newRecorder(options RecorderOptions) *Recorder {
-	base := strings.TrimRight(options.Endpoint, "/")
+	base, sendable := cleanEndpoint(options.Endpoint)
 	timeout := options.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
 	client := options.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		// The key and the records go to the address in use and never follow a redirect to another one.
+		client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	secret := options.IDSecret
 	if secret == "" {
@@ -325,8 +378,8 @@ func newRecorder(options RecorderOptions) *Recorder {
 	}
 	r := &Recorder{
 		key: options.Key,
-		// Only a web address is ever sent to.
-		usable:          options.Key != "" && (strings.HasPrefix(base, "https://") || strings.HasPrefix(base, "http://")),
+		// Without a key or a usable address nothing leaves this server.
+		usable:          options.Key != "" && sendable,
 		address:         base + "/v1/records",
 		settingsAddress: base + "/v1/settings",
 		timeout:         timeout,

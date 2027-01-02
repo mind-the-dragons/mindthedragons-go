@@ -2,8 +2,7 @@
 // server how AI apps use its tools.
 //
 //	handler := mindthedragons.Track(mcpHandler, mindthedragons.Options{
-//		Key:      os.Getenv("MINDTHEDRAGONS_KEY"),
-//		Endpoint: "...",
+//		Key: os.Getenv("MINDTHEDRAGONS_KEY"),
 //	})
 //
 // Track is the one-line install: it wraps the HTTP handler of an MCP server. NewRecorder is the
@@ -60,7 +59,8 @@ const (
 type Options struct {
 	// Key is the key for this server. With no key the Hatchling does nothing.
 	Key string
-	// Endpoint is the address records are sent to. With no address the Hatchling does nothing.
+	// Endpoint is the address records are sent to. Leave it out: the usual address is then used.
+	// With one that is not a web address the Hatchling does nothing, and standard error says so once.
 	Endpoint string
 	// Tools is the server's list of tools, as it gives it to AI apps. Optional: without it the
 	// tools are read from the server's own answers to "tools/list".
@@ -83,6 +83,10 @@ type Options struct {
 	// AllowAppSwitches allows the switches in the Mind the Dragons app that add an input or a
 	// tool to this server: likes, reasons for calls, AI model name, what is missing and feedback.
 	// Each is turned on and off in the app. Without it nothing ever touches a request or an answer.
+	//
+	// While likes, reasons for calls, what is missing or feedback is on, the introduction this
+	// server sends to an AI app that connects ("instructions") also has a few sentences that ask
+	// agents for them. They come after your own opening lines. Your own text is not changed.
 	AllowAppSwitches bool
 	// NeverSendValues makes sure no value an agent sends and no error message ever leaves this
 	// server, whatever is turned on in the Mind the Dragons app. It also rules out the switches
@@ -193,6 +197,17 @@ func recorderFor(options Options) *Recorder {
 	return recorder
 }
 
+// readyToSend gives the settings with the address in its safe form, which everything afterwards
+// uses. False when there is no key, or the address is a wrong one: nothing can be sent then.
+func readyToSend(options Options) (Options, bool) {
+	if options.Key == "" {
+		return options, false
+	}
+	endpoint, ok := cleanEndpoint(options.Endpoint)
+	options.Endpoint = endpoint
+	return options, ok
+}
+
 // core is what the one line needs for one server, however that server is reached.
 type core struct {
 	options  *Options
@@ -249,9 +264,10 @@ func (c *core) finish(seen callSeen, taken map[string]any, told *report) bool {
 // made with. Wrap the MCP handler itself, inside your own sign-in middleware, so that Identify is
 // given the request your sign-in already looked at.
 //
-// With no key or no endpoint it hands back the handler it was given.
+// With no key it hands back the handler it was given.
 func Track(handler http.Handler, options Options) http.Handler {
-	if handler == nil || options.Key == "" || options.Endpoint == "" {
+	options, ready := readyToSend(options)
+	if handler == nil || !ready {
 		return handler
 	}
 	return &trackedHandler{next: handler, core: newCore(options)}
@@ -583,7 +599,8 @@ func (e *exchange) statusOr200() int {
 }
 
 // adjustEvent gives one event of a stream as it goes out: byte for byte as the server wrote it,
-// unless it is the answer to a request for the list of tools or to a call to an added tool.
+// unless it is the answer to a request for the list of tools, the server's introduction, or the
+// answer to a call to an added tool.
 func (e *exchange) adjustEvent(event []byte) (out []byte) {
 	out = event
 	defer func() {
@@ -678,7 +695,8 @@ func (e *exchange) Flush() {
 func (e *exchange) Unwrap() http.ResponseWriter { return e.writer }
 
 // send sends an answer that was held back whole: as the server wrote it, unless it holds the
-// answer to a request for the list of tools or to a call to an added tool.
+// answer to a request for the list of tools, the server's introduction, or the answer to a call to
+// an added tool.
 func (e *exchange) send() {
 	if !e.holding {
 		return

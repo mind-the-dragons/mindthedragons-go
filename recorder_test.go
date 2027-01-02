@@ -300,10 +300,15 @@ func TestItNeverPanicsAndGivesUpOnABatchItCannotSend(t *testing.T) {
 		t.Errorf("%d requests, %d dropped", refusing.requests(), other.Dropped())
 	}
 	// Without a key, or with an address that is not a web address, nothing is sent at all.
-	for _, options := range []RecorderOptions{{Endpoint: "https://ingest.test"}, {Key: "k", Endpoint: "file:///etc/passwd"}, {Key: "k"}} {
+	for _, options := range []RecorderOptions{{Endpoint: "https://ingest.test"}, {}, {Key: "k", Endpoint: "file:///etc/passwd"}, {Key: "k", Endpoint: "not an address"}} {
+		standIn := &keepsAddresses{}
+		options.HTTPClient = &http.Client{Transport: standIn}
 		silent := newRecorder(options)
 		silent.Record(Call{Tool: "list_sightings", Outcome: Success})
 		silent.Flush()
+		if asked := standIn.addresses(); len(asked) != 0 {
+			t.Errorf("sent to %v", asked)
+		}
 	}
 }
 

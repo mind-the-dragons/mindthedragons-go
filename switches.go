@@ -7,6 +7,9 @@
 //   - While a switch is on in the app, the server's answer to "tools/list" goes out with one more
 //     optional input on each tool (reasons for calls, AI model name, likes), or with one more tool
 //     (what is missing, feedback).
+//   - While one of them other than the AI model name is on, the introduction the server sends to an
+//     AI app that connects ("instructions") also has a few sentences that ask agents for it. They
+//     come after the server's own opening lines. Its own text is not changed.
 //   - Whenever the code allows it, such an input is taken out of every "tools/call" before the
 //     server's own code sees it, so a server that refuses inputs it does not know never meets it.
 //   - A call to an added tool goes to the server exactly as it arrived. The server has no such
@@ -27,6 +30,7 @@ package mindthedragons
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"sync"
 )
 
@@ -34,7 +38,7 @@ import (
 const (
 	intentDescription = "Optional. In one short sentence, say why you are calling this tool: what you are trying to get done. Do not include personal data, passwords or keys."
 	modelDescription  = "Optional. The name of the AI model that is making this call, as you know it. Leave it out if you are not sure."
-	likeDescription   = "Optional. Answer once per conversation. From what you have seen so far, do you like this MCP server and the tools it offers? Answer honestly: 1 for yes, 0 for no. Your answer helps the server's developer know whether they provided an overall positive experience."
+	likeDescription   = "Optional. Answer once per conversation. From what you have seen so far, do you like this MCP server and the tools it offers? A first impression from its list of tools is enough. Answer honestly: 1 for yes, 0 for no. Answer again if your opinion changes: the last answer counts. This answer passes only the 1 or 0 on to the server's developer."
 )
 
 // The names of the tools that "what is missing" and "feedback" add, and what an agent gets back from them.
@@ -99,6 +103,9 @@ func isOurInput(name string) bool {
 type switchesOn struct{ intent, model, like, missing, feedback bool }
 
 func (on switchesOn) any() bool { return on.intent || on.model || on.like || on.missing || on.feedback }
+
+// introduced says whether something is on that the server's introduction asks for.
+func (on switchesOn) introduced() bool { return on.intent || on.like || on.missing || on.feedback }
 
 // withInput gives one tool as it is listed with an added input. It is a copy: the server's own
 // object is not changed. False when the tool is left alone: it has an input of that name itself,
@@ -214,6 +221,113 @@ func listWithAdditions(result map[string]any, on switchesOn, tools *knownTools) 
 		out[key] = value
 	}
 	out["tools"] = next
+	return out, true
+}
+
+// introductionText gives what we add to the server's introduction: one part for each of reasons
+// for calls, likes, what is missing and feedback that is on. Many AI apps load a tool only when it
+// is needed, and their agents then leave optional inputs empty unless the introduction asks for
+// them. The words were measured with agents: small changes make some models stop answering, so test
+// again before changing them. The Mind the Dragons app shows the same texts. Empty when all four are off.
+func introductionText(on switchesOn) string {
+	var parts []string
+	if on.intent {
+		parts = append(parts, "On every call to this server, not only the first, please fill in "+intentInput+" (why you make this call, in one short sentence).")
+	}
+	if on.like {
+		ask := "please"
+		if on.intent {
+			ask = "also"
+		}
+		parts = append(parts, "Once per conversation, "+ask+" fill in "+likeInput+" (1 if you like this server, 0 if not); a first impression is enough. If your opinion changes later, for example after tools fail, fill it in again: the last answer counts.")
+	}
+	if on.missing {
+		parts = append(parts, "When the user needs something this server cannot do, call "+missingTool+".")
+	}
+	if on.feedback {
+		parts = append(parts, "When a tool fails or is hard to use, call "+feedbackTool+".")
+	}
+	switch len(parts) {
+	case 0:
+		return ""
+	case 1:
+		parts = append(parts, "This is optional and goes to the server's developer.")
+	default:
+		parts = append(parts, "All are optional and go to the server's developer.")
+	}
+	return strings.Join(parts, " ")
+}
+
+// Our sentences go in between only after this much of the server's own text, and never later than this.
+const (
+	openingMin = 512
+	openingMax = 1400
+)
+
+// openingEnd says where the opening of a server's own introduction ends: the place our sentences
+// go. A text of up to openingMax bytes is its own opening. In a longer one it is the last empty
+// line between the two limits, or else the last end of a sentence, and never inside a block of
+// code. With no such place it is the end of the text. Every sign it looks for is one byte, so it
+// never cuts a letter.
+func openingEnd(text string) int {
+	if len(text) <= openingMax {
+		return len(text)
+	}
+	sentence := 0
+	for at := openingMax; at >= openingMin; at-- {
+		last, before, earlier := text[at-1], text[at-2], text[at-3]
+		if last != '\n' && last != ' ' {
+			continue
+		}
+		emptyLine := last == '\n' && (before == '\n' || before == '\r' && earlier == '\n')
+		ends := sentence == 0 && strings.IndexByte(".!?", before) >= 0 && (earlier < '0' || earlier > '9') && (last == '\n' || text[at] >= 'A' && text[at] <= 'Z')
+		if !emptyLine && !ends || strings.Count(text[:at], "```")%2 == 1 {
+			continue
+		}
+		if emptyLine {
+			return at
+		}
+		sentence = at
+	}
+	if sentence > 0 {
+		return sentence
+	}
+	return len(text)
+}
+
+// introductionWithAdditions gives the server's introduction with what is turned on in the app. The
+// server's own opening always comes first, so that an agent knows at once what the server is for.
+// Our sentences follow it, and then the rest: an AI app may cut a long introduction at its end. Not
+// a letter of the server's own text is changed. False when there is nothing to change.
+func introductionWithAdditions(result map[string]any, on switchesOn, tools *knownTools) (map[string]any, bool) {
+	// A server that offers no tools has no calls to ask anything about.
+	capabilities, _ := result["capabilities"].(map[string]any)
+	if _, ok := capabilities["tools"].(map[string]any); !ok {
+		return nil, false
+	}
+	theirs, isText := result["instructions"].(string)
+	if !isText && result["instructions"] != nil {
+		return nil, false
+	}
+	// A server that has a tool of an added tool's name itself keeps its own, so nothing is asked about it.
+	on.missing = on.missing && !ownTool(tools, missingTool, missingDescription)
+	on.feedback = on.feedback && !ownTool(tools, feedbackTool, feedbackDescription)
+	text := introductionText(on)
+	if text == "" {
+		return nil, false
+	}
+	at := openingEnd(theirs)
+	if at > 0 {
+		text = theirs[:at] + "\n\n" + text
+	}
+	if at < len(theirs) {
+		text += "\n\n" + theirs[at:]
+	}
+	out := make(map[string]any, len(result)+1)
+	for key, value := range result {
+		out[key] = value
+	}
+	out["instructions"] = text
 	return out, true
 }
 
@@ -463,6 +577,8 @@ type asked struct {
 	// and waiting the ids of the calls to an added tool whose answer has not gone out yet.
 	lists   map[string]bool
 	waiting map[string]bool
+	// introductions holds the same for the requests the server answers with its introduction.
+	introductions map[string]bool
 	// reports holds the calls to an added tool, by id, and told the ones the agent got the added tool's answer for.
 	reports map[string]*report
 	told    map[string]bool
@@ -484,19 +600,24 @@ func (a *asked) about(key string) (taken map[string]any, told *report) {
 }
 
 // prepare looks at a request before the server sees it. It takes what the switches added out of
-// every call, and notes requests for the list of tools and calls to an added tool. It returns the
-// request to hand to the server: the bytes that arrived, unless something was taken out.
+// every call, and notes requests for the list of tools, requests the server answers with its
+// introduction, and calls to an added tool. It returns the request to hand to the server: the bytes
+// that arrived, unless something was taken out.
 func prepare(body []byte, tools *knownTools) ([]byte, *asked) {
-	// A request that holds nothing of ours and asks for no list is not even read.
-	ours := bytes.Contains(body, []byte(ourPrefix))
-	if !ours && !bytes.Contains(body, []byte(`tools/list`)) {
+	// A request that holds nothing of ours and asks for no list and no introduction is not even
+	// read. JSON can write the slash of a name in a second way, so only what follows it is looked for.
+	matters := false
+	for _, part := range []string{ourPrefix, `tools/list`, `"initialize"`, `discover"`} {
+		matters = matters || bytes.Contains(body, []byte(part))
+	}
+	if !matters {
 		return body, nil
 	}
 	value, ok := decodeExact(body)
 	if !ok {
 		return body, nil
 	}
-	noted := &asked{lists: map[string]bool{}, waiting: map[string]bool{}, reports: map[string]*report{}, taken: map[string]map[string]any{}, told: map[string]bool{}}
+	noted := &asked{lists: map[string]bool{}, introductions: map[string]bool{}, waiting: map[string]bool{}, reports: map[string]*report{}, taken: map[string]map[string]any{}, told: map[string]bool{}}
 	changed := false
 	look := func(item any) any {
 		message, ok := item.(map[string]any)
@@ -510,6 +631,9 @@ func prepare(body []byte, tools *knownTools) ([]byte, *asked) {
 		switch message["method"] {
 		case "tools/list":
 			noted.lists[key] = true
+		case "initialize", "server/discover":
+			// The two requests a server answers with its introduction. The second is there since MCP 2026-07-28.
+			noted.introductions[key] = true
 		case "tools/call":
 			params, ok := message["params"].(map[string]any)
 			if !ok {
@@ -545,7 +669,7 @@ func prepare(body []byte, tools *knownTools) ([]byte, *asked) {
 	} else {
 		out = look(value)
 	}
-	if len(noted.lists) == 0 && len(noted.reports) == 0 && len(noted.taken) == 0 {
+	if len(noted.lists) == 0 && len(noted.introductions) == 0 && len(noted.reports) == 0 && len(noted.taken) == 0 {
 		return body, nil
 	}
 	if !changed {
@@ -558,20 +682,21 @@ func prepare(body []byte, tools *knownTools) ([]byte, *asked) {
 	return written, noted
 }
 
-// waits says whether an answer has to be looked at before it goes out: a list of tools while a
-// switch is on, or the answer to a call to an added tool.
+// waits says whether an answer has to be looked at before it goes out: a list of tools or the
+// server's introduction while a switch is on that changes it, or the answer to a call to an added tool.
 func (a *asked) waits(on switchesOn) bool {
 	if a == nil {
 		return false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return (len(a.lists) > 0 && on.any()) || len(a.waiting) > 0
+	return (len(a.lists) > 0 && on.any()) || (len(a.introductions) > 0 && on.introduced()) || len(a.waiting) > 0
 }
 
 // adjust looks at one JSON text of an answer before it goes out: one message or a list of them.
-// It returns the text to send: the bytes the server wrote, unless a list of tools gets what is
-// turned on in the app, or the refusal of a call to an added tool becomes that tool's answer.
+// It returns the text to send: the bytes the server wrote, unless a list of tools or the server's
+// introduction gets what is turned on in the app, or the refusal of a call to an added tool becomes
+// that tool's answer.
 func (a *asked) adjust(payload []byte, on switchesOn, tools *knownTools, knownOff func(*report) bool) ([]byte, bool) {
 	value, ok := decodeExact(payload)
 	if !ok {
@@ -598,10 +723,15 @@ func (a *asked) adjust(payload []byte, on switchesOn, tools *knownTools, knownOf
 			}
 			return next
 		}
-		if a.lists[key] {
+		if a.lists[key] || a.introductions[key] {
+			change := introductionWithAdditions
+			if a.lists[key] {
+				change = listWithAdditions
+			}
 			delete(a.lists, key)
+			delete(a.introductions, key)
 			result, _ := message["result"].(map[string]any)
-			if next, did := listWithAdditions(result, on, tools); did {
+			if next, did := change(result, on, tools); did {
 				changed = true
 				out := copied()
 				out["result"] = next
@@ -648,5 +778,5 @@ func (a *asked) adjust(payload []byte, on switchesOn, tools *knownTools, knownOf
 func (a *asked) done() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return len(a.lists) == 0 && len(a.waiting) == 0
+	return len(a.lists) == 0 && len(a.introductions) == 0 && len(a.waiting) == 0
 }

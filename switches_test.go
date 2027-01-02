@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -312,7 +313,14 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	memoryFolderFor = func() string { return folder }
+	// No test reaches anything but this computer, also when one forgets its stand-in.
+	blocked.RoundTripper = http.DefaultTransport
+	http.DefaultTransport = blocked
 	code := m.Run()
+	if tried := blocked.tried(); len(tried) > 0 {
+		fmt.Println("FAIL: a test has no stand-in and tried to reach", tried)
+		code = 1
+	}
 	_ = os.RemoveAll(folder)
 	os.Exit(code)
 }
